@@ -2728,7 +2728,9 @@ function renderSettings() {
       } else if (key === 'bgNotify') {
         if (inp.checked) askNotifications({ manual: true });
       } else if (key === 'syncWifiOnly') {
-        render({ keepScroll: true }); // Wi-Fi-only sync also keeps downloads on Wi-Fi: show it on that switch
+        // Wi-Fi-only sync also keeps downloads on Wi-Fi: show it on that switch (in place, so focus stays here)
+        const dl = $('[data-set="wifiOnly"]', main);
+        if (dl) { dl.checked = !!(settings.wifiOnly || inp.checked); dl.disabled = inp.checked; }
         if (!inp.checked) sync();
       } else if ((key === 'autoDownload' || key === 'wifiOnly') && inp.checked) prefetch();
     };
