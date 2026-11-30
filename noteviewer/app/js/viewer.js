@@ -134,6 +134,7 @@ export class Viewer {
     this.pages = sizes.map((s, i) => ({ i, ...s, el: null, canvas: null, scale: 0, links: false }));
     this.maxRatio = Math.min(4, Math.max(...sizes.map((s) => s.h / s.w)));
     this.buildPages();
+    this.inkReadFailed = false;
     if (meta.preview) { // (nothing kept for a preview: no writing, nothing to save)
       this.inkPages = null;
       this.inkLost = [];
@@ -1935,11 +1936,24 @@ export class Viewer {
   /** Pages marked as changed in this version (found when it was first opened). */
   // ------------------------------------------------------------------ handwriting (kept on this device)
   /** The note's handwriting, after any save still under way (a newer version reopening the note). */
-  async loadInkFor(meta, gen) {
+  async loadInkFor(meta, gen, attempt = 0) {
     if (this.inkSaving) await this.inkSaving.catch(() => {});
     const inkGen = inkGeneration();
-    const rec = await loadInk(meta.id);
+    let rec;
+    try {
+      rec = await loadInk(meta.id);
+    } catch (e) {
+      // Not read: no writing on it (a save would start from nothing and replace what is stored).
+      // Tried again a few times; until then the pen says why it does nothing.
+      console.warn('handwriting not read', e && e.name);
+      if (gen !== this.gen) return;
+      this.inkPages = null;
+      this.inkReadFailed = true;
+      if (attempt < 3) setTimeout(() => { if (gen === this.gen && !this.inkPages) this.inkLoading = this.loadInkFor(meta, gen, attempt + 1); }, 2000 * (attempt + 1));
+      return;
+    }
     if (gen !== this.gen) return;
+    this.inkReadFailed = false;
     this.inkPages = rec.pages;
     this.inkGen = inkGen;
     this.inkLost = rec.lost || [];
@@ -2022,6 +2036,28 @@ export class Viewer {
     if (on && this.meta && this.meta.preview) { toast(t('previewAddFirst')); return; }
     on = !!on && !!this.doc;
     if (on === !!this.inking) return;
+    // One window writes on a note at a time (each saves the whole note: two would undo each other).
+    if (on && navigator.locks && !(this.inkLock && this.inkLock.id === this.meta.id)) {
+      if (this.inkLockAsking) return; // (a second tap while the first one asks)
+      const meta = this.meta;
+      const gen = this.gen;
+      this.inkLockAsking = true;
+      this.takeInkLock(meta.id).then(async (held) => {
+        // (only this request's own lock is let go here, never one taken later for another note)
+        const drop = () => { if (held && held.release) held.release(); if (this.inkLock === held) this.inkLock = null; };
+        try {
+          if (gen !== this.gen || this.meta !== meta) { drop(); return; }
+          if (!held) { toast(t('inkOtherWindow'), { duration: 6000 }); return; }
+          // (what another window saved last, before writing on it here)
+          if (this.inkRev === this.inkSavedRev && !this.inkTimer) { this.inkLoading = this.loadInkFor(meta, gen); await this.inkLoading; }
+          if (gen !== this.gen || this.meta !== meta || this.inkLock !== held) { drop(); return; }
+        } finally {
+          this.inkLockAsking = false;
+        }
+        this.setInking(true);
+      });
+      return;
+    }
     this.cancelStroke();
     this.inking = on;
     this.root.classList.toggle('inking', on);
@@ -2037,10 +2073,39 @@ export class Viewer {
       const b = $('[data-ink].on', this.inkBar) || $('[data-ink]', this.inkBar);
       if (b && document.activeElement && this.root.contains(document.activeElement)) b.focus({ preventScroll: true });
     } else {
-      this.flushInk();
+      const lock = this.inkLock;
+      this.inkLock = null;
+      // (held until what was written here is saved, then another window may write)
+      Promise.resolve(this.flushInk()).catch(() => {}).finally(() => { if (lock && lock.release) lock.release(); });
       const pen = $('.vdock [data-act="ink"]', this.root);
       if (pen && this.inkBar.contains(document.activeElement)) pen.focus({ preventScroll: true });
     }
+  }
+
+  /**
+   * Resolves to the lock this window now holds for the note ({id, release}), or null when another
+   * window has it. When the browser refuses locks (site storage blocked), writing goes on as before.
+   */
+  takeInkLock(id) {
+    return new Promise((resolve) => {
+      navigator.locks.request('gnv-ink:' + id, { ifAvailable: true }, (lock) => {
+        if (!lock) { resolve(null); return null; }
+        const held = { id, release: null };
+        this.inkLock = held;
+        resolve(held);
+        return new Promise((r) => { held.release = r; });
+      }).catch(() => {
+        const held = { id, release: null }; // (no real lock: a stand-in, so it isn't asked for again)
+        this.inkLock = held;
+        resolve(held);
+      });
+    });
+  }
+
+  releaseInkLock() {
+    const lock = this.inkLock;
+    this.inkLock = null;
+    if (lock && lock.release) lock.release();
   }
 
   updateInkBar() {
@@ -2079,6 +2144,10 @@ export class Viewer {
   }
 
   inkDown(e) {
+    if (this.inking && !this.inkPages && this.inkReadFailed && !this.pinch) {
+      if (!this.inkFailToastAt || Date.now() - this.inkFailToastAt > 4000) { this.inkFailToastAt = Date.now(); toast(t('inkReadFailed'), { duration: 5000 }); }
+      return;
+    }
     if (!this.inking || !this.inkPages || this.pinch || this.stroke) return;
     if (e.pointerType === 'pen') this.notePen();
     const finger = e.pointerType === 'touch';

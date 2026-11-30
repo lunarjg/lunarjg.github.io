@@ -54,11 +54,14 @@ function readPending() {
   if (typeof j.id === 'string' && j.pages) return { [j.id]: { pages: j.pages, lost: j.lost, g: inkGeneration() } };
   return j && typeof j === 'object' ? j : {};
 }
-/** A save finished: a kept copy of this session's writing that is not newer than it goes. */
+/**
+ * A save finished: a kept copy of this session's writing that is not newer than it goes, and a copy
+ * another run left that couldn't be put back (this save started from it: see loadInk).
+ */
 function dropPending(id, token) {
   const j = readPending();
   const e = j[id];
-  if (!e || (token != null && !(e.s === SESSION && e.t <= token))) return;
+  if (!e || (token != null && e.s === SESSION && !(e.t <= token))) return;
   delete j[id];
   if (Object.keys(j).length) writeJSON(PENDING, j); else localStorage.removeItem(PENDING);
 }
@@ -121,6 +124,11 @@ export function hasInk(id) {
   return !!readIndex()[id];
 }
 
+/** Ids of the notes with handwriting on this device. */
+export function inkIds() {
+  return Object.keys(readIndex());
+}
+
 /** Notes with handwriting on this device. */
 export function inkNoteCount() {
   return Object.keys(readIndex()).length;
@@ -161,12 +169,20 @@ export function recoverInk() {
   }).catch(() => { /* tried again next time */ });
 }
 
+/**
+ * A note's handwriting. A failed read throws (it is not "no writing": a save from an empty start
+ * would replace what is stored), so the caller doesn't let it be written on until a read works.
+ */
 export async function loadInk(id) {
   await recoverInk();
-  try {
-    const rec = await serial(() => idb.get(STORE, id));
-    if (rec && rec.pages) return { pages: cleanPages(rec.pages), lost: cleanLost(rec.lost) };
-  } catch { /* none */ }
+  // A copy kept when the app went away that couldn't be put back (storage refused it): it is newer
+  // than what is stored, so it is what the note shows (the next save writes it and replaces the copy).
+  const e = readPending()[id];
+  if (e && e.s !== SESSION && e.pages && typeof e.pages === 'object' && (e.g == null || e.g === inkGeneration())) {
+    return { pages: cleanPages(e.pages), lost: cleanLost(e.lost) };
+  }
+  const rec = await serial(() => idb.get(STORE, id));
+  if (rec && rec.pages) return { pages: cleanPages(rec.pages), lost: cleanLost(rec.lost) };
   return { pages: {}, lost: [] };
 }
 
@@ -200,11 +216,21 @@ export function moveInk(from, to) {
     const pages = cleanPages(b && b.pages);
     for (const [n, e] of Object.entries(cleanPages(a.pages))) {
       const t2 = pages[n] || (pages[n] = { v: e.v, s: [] });
-      for (const st of e.s) t2.s.push(st.v == null && e.v !== t2.v && e.v != null ? { ...st, v: e.v } : st);
+      // (a move tried again after the source couldn't be deleted adds no stroke twice: each stroke
+      // already there stands for one moved one; two equal strokes of the note itself both stay)
+      const key = (st) => JSON.stringify(st.v == null ? { ...st, v: t2.v } : st);
+      const have = new Map();
+      for (const st of t2.s) have.set(key(st), (have.get(key(st)) || 0) + 1);
+      for (const st of e.s) {
+        const moved = st.v == null && e.v !== t2.v && e.v != null ? { ...st, v: e.v } : st;
+        const n = have.get(key(moved)) || 0;
+        if (n > 0) { have.set(key(moved), n - 1); continue; }
+        t2.s.push(moved);
+      }
     }
     await writePages(to, pages, [...cleanLost(b && b.lost), ...cleanLost(a.lost)]);
     await writePages(from, {});
-  }).catch(() => { /* stays where it was */ });
+  }).then(() => true, () => false); // (false: it stays where it was)
 }
 
 export function clearAllInk() {
