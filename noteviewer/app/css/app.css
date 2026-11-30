@@ -421,6 +421,8 @@ button.glist-row:active, a.glist-row:active, label.glist-row:active { background
 .ocrbusy .textbtn { min-height: 44px; }
 /* Korean: break lines between words, not inside them. */
 :lang(ko) .vloading .empty p, :lang(ko) .ocrbusy span, :lang(ko) .glist-label, :lang(ko) .glist-label small, :lang(ko) #toast span, :lang(ko) .sr-ocr, :lang(ko) .autotoc-note, :lang(ko) .outline .glist-label { word-break: keep-all; }
+/* Japanese: keep words (ダウンロード) whole where the WebView supports it. */
+:lang(ja) .glist-label, :lang(ja) .glist-label small { word-break: auto-phrase; }
 .autotoc-note { color: var(--text); }
 @media (min-width: 700px) { .autotoc-note { max-width: 720px; margin-left: auto; margin-right: auto; } }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -461,6 +463,7 @@ button.glist-row:active, a.glist-row:active, label.glist-row:active { background
 }
 .switch:checked { background: var(--accent); box-shadow: none; }
 .switch:checked::after { transform: translateX(20px); }
+.switch:disabled { opacity: .45; }
 
 /* library sources: 전체 / Google 드라이브 / MYBOX / GitHub (scrolls sideways when they don't fit) */
 .srcbar { display: flex; gap: 8px; padding: 4px 16px 8px; overflow-x: auto; scrollbar-width: none; scroll-padding-inline: 16px; }
