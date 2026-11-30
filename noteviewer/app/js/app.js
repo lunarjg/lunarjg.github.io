@@ -22,6 +22,7 @@ import { $, $$, esc, scrollBehavior, toast, actionSheet, dialog, formDialog, mod
 import { t, LANGS, applyLang, currentLang, joinList, listSep } from './i18n.js';
 import { ocrSupported, ocrOn, loadOcr, indexDoc, doneCount, findAll } from './ocr.js';
 import { base64Of } from './export.js';
+import { isPro, proSold, proState, onProChange, buyPro, restorePro, proError } from './pro.js';
 import { baseName, formatOf, converted, sniff, cfbFormat, DOCX_TYPE, CONVERT_VERSION, driveFormat, zipFormat, formatTag } from './formats.js';
 
 settings.ghRepos = github.cleanRepos(settings.ghRepos);
@@ -73,6 +74,7 @@ const canFetch = (f) => (f.source === 'github' ? navigator.onLine : cloudOf(f) ?
  */
 function fetchRemote(f, opts = {}) {
   if (!converted(f)) return fetchFile(f, opts);
+  if (!isPro()) return Promise.reject(proError('docs')); // Word and Hangul documents: Pro
   // One conversion per note version: whoever asks again (the viewer while the background download
   // converts it, say) waits for the same one, and a wait the user sees makes it go first.
   const key = versionKey(f);
@@ -320,6 +322,9 @@ async function getPdf(f, onProgress, signal) {
     if (!res.ok) throw new Error(t('errSampleLoad'));
     return res.blob();
   }
+  // Word and Hangul notes from a cloud or GitHub need Pro, also when a converted copy is kept (the
+  // same rule whether or not it still is). Ones imported into the library are PDFs on the phone.
+  if (remote(f) && converted(f) && !isPro()) throw proError('docs');
   if (f.source === 'local') {
     const b = await cache.getPdf(f.id);
     if (!b) throw new Error(t('errLocalMissing'));
@@ -493,7 +498,7 @@ async function prefetch() {
       if (cache.isFresh(f)) { queueCover(f); continue; }
       if (!canAutoDownload() || !canFetch(f) || (driveFailed && f.source === 'drive') || cloudFailed.has(f.source)) continue;
       if (f.source === 'github' && f.size > GH_PREFETCH_MAX) continue; // someone else's big file: only when opened
-      if (converted(f) && (skipConvert(f) || f.size > PREFETCH_CONVERT_MAX)) continue; // a document that can't (or would take long to) be converted: only when opened
+      if (converted(f) && (!isPro() || skipConvert(f) || f.size > PREFETCH_CONVERT_MAX)) continue; // a document that can't (or would take long to) be converted: only when opened
       status.detail = t('downloadingNote', { name: f.name });
       renderStatus();
       try {
@@ -709,6 +714,7 @@ function ghRowError(e) {
 
 /** Settings → GitHub → 저장소 추가: paste a link, check it, add it. */
 async function addRepo(prefill = '') {
+  if (!requirePro('github')) return;
   if (settings.ghRepos.length >= github.MAX_REPOS) { toast(t('ghTooMany', { n: github.MAX_REPOS })); return; }
   const v = await dialog({
     title: t('ghAddTitle'),
@@ -1104,6 +1110,7 @@ function syncOthers(opts = {}) {
  */
 let lastDav = { url: '', user: '' };
 async function connectCloud(k, { reauth = false } = {}) {
+  if (!reauth && !requirePro('clouds')) return;
   const mod = CLOUDS[k];
   if (!mod.available() || cloudSigningIn[k]) return;
   const before = mod.account();
@@ -1216,6 +1223,7 @@ async function disconnectCloud(k) {
 }
 
 function addCloudFolder(k) {
+  if (!requirePro('clouds')) return;
   const mod = CLOUDS[k];
   if (cloudFolders(k).length >= MAX_CLOUD_FOLDERS) { toast(t('cloudTooMany', { n: MAX_CLOUD_FOLDERS, name: mod.label() })); return; }
   const suggestions = mod.findNoteFolders().catch(() => []);
@@ -1277,7 +1285,7 @@ const addableClouds = () => CLOUD_KEYS.filter((k) => CLOUDS[k].available() && !C
 
 function addCloud() {
   const ks = addableClouds();
-  if (!ks.length) return;
+  if (!ks.length || !requirePro('clouds')) return;
   if (ks.length === 1) { connectCloud(ks[0]); return; }
   actionSheet({
     title: t('cloudAddTitle'),
@@ -1312,7 +1320,7 @@ function cloudsSection() {
         </button>`).join('')}
         <button class="glist-row" data-a="cloudadd" data-k="${k}" ${acc.reauth ? 'disabled' : ''}>
           <span class="glist-ic green">${icon('plus')}</span>
-          <span class="glist-label">${t('addFolder')}<small>${t('cloudAddFolderSub', { name: mod.label() })}</small></span>
+          <span class="glist-label">${t('addFolder')}${proTag()}<small>${t('cloudAddFolderSub', { name: mod.label() })}</small></span>
         </button>
         ${acc.reauth ? `
         <button class="glist-row danger" data-a="clouddisconnect" data-k="${k}">
@@ -1326,7 +1334,7 @@ function cloudsSection() {
       ${canAdd ? `${shown.length ? '<div class="glist-gap"></div>' : ''}<div class="glist">
         <button class="glist-row" data-a="cloudnew">
           <span class="glist-ic blue">${icon('cloud')}</span>
-          <span class="glist-label">${t('cloudAddTitle')}<small>${esc(joinList(addableClouds().map((k) => CLOUDS[k].label())))}</small></span>${icon('chevronRight', 'chev')}
+          <span class="glist-label">${t('cloudAddTitle')}${proTag()}<small>${esc(joinList(addableClouds().map((k) => CLOUDS[k].label())))}</small></span>${icon('chevronRight', 'chev')}
         </button>
       </div>` : ''}
       <p class="muted small pad">${t('cloudsNote')}</p>`;
@@ -2491,6 +2499,14 @@ function renderSettings() {
   main.innerHTML = `
     ${largeHeader({ title: t('tabSettings') })}
     <div class="settings">
+      <div class="glist">
+        <button class="glist-row" data-a="pro">
+          <span class="glist-ic orange">${icon('star')}</span>
+          <span class="glist-label">${t('proTitle')}<small>${t(isPro() ? 'proRowOwned' : 'proRowSub')}</small></span>
+          <span class="glist-value">${isPro() ? t('proOn') : proState().pending ? t('proPendingShort') : esc(proState().price)}</span>${icon('chevronRight', 'chev')}
+        </button>
+      </div>
+
       <h3 class="sechead">${t('googleDrive')}</h3>
       <div class="glist">
         ${configured() ? `
@@ -2517,7 +2533,7 @@ function renderSettings() {
         </button>`}
         <button class="glist-row" data-a="addsource" ${connected && settings.sources.length ? '' : 'disabled'}>
           <span class="glist-ic green">${icon('plus')}</span>
-          <span class="glist-label">${t('addFolder')}<small>${t(NATIVE && NATIVE.addAccount ? 'addFolderSub' : 'addFolderSubWeb')}</small></span>
+          <span class="glist-label">${t('addFolder')}${proTag()}<small>${t(NATIVE && NATIVE.addAccount ? 'addFolderSub' : 'addFolderSubWeb')}</small></span>
         </button>
         <button class="glist-row" data-a="sync" ${connected ? '' : 'disabled'}>
           <span class="glist-ic green">${icon('sync')}</span>
@@ -2541,7 +2557,7 @@ function renderSettings() {
         </button>`).join('')}
         <button class="glist-row" data-a="ghadd">
           <span class="glist-ic green">${icon('plus')}</span>
-          <span class="glist-label">${t('ghAdd')}<small>${t('ghAddSub')}</small></span>
+          <span class="glist-label">${t('ghAdd')}${proTag()}<small>${t('ghAddSub')}</small></span>
         </button>
       </div>
       <p class="muted small pad">${t('ghNote')}</p>
@@ -2601,7 +2617,7 @@ function renderSettings() {
       <div class="glist">
         <button class="glist-row" data-a="import">
           <span class="glist-ic purple">${icon('plus')}</span>
-          <span class="glist-label">${t('importPdf')}<small>${t('importPdfSub')}</small></span>${icon('chevronRight', 'chev')}
+          <span class="glist-label">${t('importPdf')}<small>${t(isPro() ? 'importPdfSub' : 'importPdfSubFree')}</small></span>${icon('chevronRight', 'chev')}
         </button>
         ${ocrSupported() ? `
         <label class="glist-row">
@@ -3012,6 +3028,7 @@ async function removeSource(i) {
 
 /** One more note folder: from an account already connected or (Android app) another Google account. */
 function addSource() {
+  if (!requirePro('folders')) return;
   const main = drive.account();
   const items = [
     { acct: '', email: main ? main.email : t('connected') },
@@ -3138,6 +3155,7 @@ function toggleFav(id) {
 }
 
 async function downloadOne(f) {
+  if (remote(f) && converted(f) && !requirePro('docs')) return;
   if (!canFetch(f)) { toast(f.source === 'github' ? t('noInternet') : cloudOf(f) ? (navigator.onLine ? reauthText(f.source) : t('noInternet')) : t('reconnectDrive')); return; }
   toast(t('downloadingName', { name: f.name }));
   try {
@@ -3148,7 +3166,7 @@ async function downloadOne(f) {
     refreshCells(f.id);
     toast(t('availableOffline'));
   } catch (e) {
-    toast(e.message);
+    if (e && e.pro) openPro('docs'); else toast(e.message);
   }
 }
 
@@ -3183,6 +3201,7 @@ async function prepareDoc(file) {
   if (kind !== 'pdf' && !word) return kind === 'hwp3' ? { oldHwp: baseName(file.name) || file.name || '' } : null;
   const name = baseName(file.name);
   if (!word) return { pdf: file, name, fmt: null };
+  if (!isPro()) throw proError('docs'); // Word and Hangul documents: Pro
   const say = (p) => toast(t('convertingNamePct', { name, pct: Math.round(p * 100) }), { duration: 10 * 60_000 });
   let shown = -1;
   say(0);
@@ -3223,12 +3242,14 @@ async function importFiles(fileList, { open = true } = {}) {
   const failed = [];
   let failMsg = '';
   let oldHwp = ''; // (a Hangul file older than HWP 5.0 that was left out: said by name)
+  let needPro = false; // (a Word or Hangul document left out: Pro opens them)
   const startedAt = location.hash;
   for (const file of fileList) {
     let doc;
     try {
       doc = await prepareDoc(file);
     } catch (e) {
+      if (e && e.pro) { needPro = true; continue; }
       console.warn('convert failed', e);
       failed.push(baseName(file.name));
       failMsg = e && e.convert ? e.message : t('convBroken');
@@ -3243,8 +3264,9 @@ async function importFiles(fileList, { open = true } = {}) {
     if (stored.replaced) replaced++;
     last = stored.id;
   }
+  if (needPro) openPro('docs');
   if (failed.length) toast(failed.length === 1 && !last ? failMsg : t('convFailedSome', { name: joinList(failed) }), { duration: 6000 });
-  if (!last) { if (!failed.length) toast(oldHwp ? t('oldHwp3', { name: oldHwp }) : t('onlyPdf'), oldHwp ? { duration: 6000 } : undefined); return; }
+  if (!last) { if (!failed.length && !needPro) toast(oldHwp ? t('oldHwp3', { name: oldHwp }) : t('onlyPdf'), oldHwp ? { duration: 6000 } : undefined); return; }
   if (!failed.length) toast(replaced ? t('sameNameUpdated') : t('imported'));
   if (replaced && viewer.isOpen && viewer.meta && viewer.meta.id === last) reloadOpenDoc();
   else if (!open) return; // (a file opened with Note Viewer comes next, as a preview)
@@ -3350,6 +3372,13 @@ async function openDoc(id, page) {
     if (e && e.name === 'AbortError') { if (seq === openSeq) { viewer.meta = null; openDoc(id, page); } return; }
     const loading = $('.vloading', viewer.root);
     loading.hidden = false;
+    if (e && e.pro) {
+      loading.innerHTML = `
+      <div class="empty">${icon('star')}<b>${t('proNeedDocs')}</b><p>${esc(t('proNeedDocsSub'))}</p>
+      <button class="pill-btn" data-pro-open>${t('proSee')}</button></div>`;
+      $('[data-pro-open]', loading).onclick = () => openPro('docs');
+      return;
+    }
     // A document that couldn't be converted: trying again would fail the same way.
     const conv = !!(e && e.convert);
     loading.innerHTML = `
@@ -3404,7 +3433,7 @@ async function reloadOpenDoc(force = false) {
   } catch (e) {
     if (!stillHere()) return;
     viewer.loading.hidden = true;
-    toast(e.message);
+    if (e && e.pro) openPro('docs'); else toast(e.message);
   }
 }
 
@@ -3491,6 +3520,7 @@ document.addEventListener('click', (e) => {
   } else if (act === 'pickroot') openFolderPicker(suggestFolders());
   else if (act === 'srcmenu') sourceMenu(+a.dataset.i);
   else if (act === 'addsource') addSource();
+  else if (act === 'pro') openPro();
   else if (act === 'removeacct') removeAccount(a.dataset.acct);
   else if (act === 'ghadd') addRepo();
   else if (act === 'ghmenu') repoMenu(+a.dataset.i);
@@ -3790,6 +3820,7 @@ async function importShares() {
       try {
         if (await openPreview(opened[k], { quiet: k > 0 })) break;
       } catch (e) {
+        if (e && e.pro) { if (k === 0) openPro('docs'); continue; }
         console.error(e);
         if (k === 0) toast(e && e.convert ? e.message : t('shareFailed', { name: opened[k].name }), { duration: 6000 });
       }
@@ -3808,6 +3839,100 @@ async function importSharedFiles(files, { open = true } = {}) {
     toast(e && e.name === 'QuotaExceededError' ? t('storageFull') : t('shareFailed', { name: joinList(files.map((f) => f.name)) }));
   }
 }
+
+// ====================================================================== Note Viewer Pro (js/pro.js)
+
+/** What needs Pro may go on: true with Pro; otherwise the Pro page opens (saying why) and false. */
+function requirePro(what) {
+  if (isPro()) return true;
+  openPro(what);
+  return false;
+}
+
+/** "Pro" after the name of something that needs it (until bought). */
+const proTag = () => (isPro() ? '' : ` <span class="pro-tag">Pro</span>`);
+
+let proPage = null; // {el, close} while the Pro page is open
+
+/** The Pro page: what it adds, the price and the purchase (Android app), or where to get it (web). */
+function openPro(why = '') {
+  if (proPage) { proPage.close(); proPage = null; }
+  const clouds = CLOUD_KEYS.filter((k) => CLOUDS[k].available()).map((k) => CLOUDS[k].label());
+  const item = (ic, title, sub) => `<li>${icon(ic)}<span><b>${title}</b><small>${sub}</small></span></li>`;
+  const body = `
+    <div class="pro">
+      ${why ? `<p class="pro-why">${t('proWhy_' + why)}</p>` : ''}
+      <div class="pro-hero">${icon('star')}<b>${t('proTitle')}</b><p>${t('proLead')}</p></div>
+      <ul class="pro-list">
+        ${item('file', t('proDocs'), t('proDocsSub'))}
+        ${item('folder', t('proFolders'), t(NATIVE && NATIVE.addAccount ? 'proFoldersSub' : 'proFoldersSubWeb'))}
+        ${clouds.length ? item('cloud', t('proClouds'), esc(joinList(clouds))) : ''}
+        ${item('branch', 'GitHub', t('proGithubSub'))}
+      </ul>
+      <p class="muted small">${t('proFree')}</p>
+      <div class="pro-actions"></div>
+      <p class="sr-only" role="status" data-pro-status></p>
+      ${proSold() ? `<p class="muted small">${t('proPlayNote')}</p>` : ''}
+    </div>`;
+  const page = modalPage({ title: t('proTitle'), body, onClose: () => { if (proPage === page) proPage = null; } });
+  proPage = page;
+  page.pending = proState().pending; // (a change while it is open is announced in its status line)
+  // (why it opened is read with the page's name, not only seen)
+  const whyEl = $('.pro-why', page.el);
+  if (whyEl) { whyEl.id = 'prowhy'; $('.mpage', page.wrap).setAttribute('aria-describedby', 'prowhy'); }
+  drawProActions();
+}
+
+function drawProActions() {
+  const box = proPage && $('.pro-actions', proPage.el);
+  if (!box) return;
+  const st = proState();
+  const hadFocus = box.contains(document.activeElement); // (kept in the page when redrawn)
+  // Payment pending began or ended while the page is open: said once (the page's own status line).
+  if (!!st.pending !== !!proPage.pending) {
+    proPage.pending = st.pending;
+    const status = $('[data-pro-status]', proPage.el);
+    if (status && !isPro()) status.textContent = st.pending ? t('proPending') : t('proPendingOver');
+  }
+  if (isPro()) {
+    box.innerHTML = `<p class="pro-owned">${icon('checkCircle')}<span>${t('proThanks')}</span></p>`;
+  } else if (!proSold()) {
+    box.innerHTML = `<p class="pro-owned">${icon('phone')}<span>${t('proAppOnly')}</span></p>`;
+  } else {
+    box.innerHTML = `
+      ${st.pending ? `<p class="pro-owned">${icon('info')}<span>${t('proPending')}</span></p>` : `
+      <button class="primary-btn pro-buy" data-pro="buy">${st.price ? t('proBuyPrice', { price: esc(st.price) }) : t('proBuy')}</button>`}
+      <button class="textbtn" data-pro="restore">${t('proRestore')}</button>`;
+    const buy = $('[data-pro=buy]', box);
+    if (buy) buy.onclick = () => { if (!navigator.onLine) { toast(t('noInternet')); return; } buyPro(); };
+    $('[data-pro=restore]', box).onclick = () => { if (!navigator.onLine) { toast(t('noInternet')); return; } toast(t('proChecking')); restorePro(); };
+  }
+  if (hadFocus) {
+    const to = $('[data-pro=restore]', box) || $('[data-pro=buy]', box);
+    if (to) to.focus({ preventScroll: true }); else { box.tabIndex = -1; box.focus({ preventScroll: true }); }
+  }
+}
+
+let hadPro = isPro();
+onProChange((st, event) => {
+  const gotPro = st.owned && !hadPro; // (also a pending payment finished while the app was away: event "")
+  hadPro = st.owned;
+  if (gotPro && !event) event = 'bought';
+  const msg = { bought: 'proBought', pending: 'proPending', restored: 'proRestored', notOwned: 'proNotOwned', error: 'proError' }[event];
+  if (msg && !(event === 'pending' && proPage)) toast(t(msg), { duration: 5000 }); // (the open page says pending itself)
+  if (st.owned && (gotPro || event === 'bought' || event === 'restored')) {
+    if (proPage) { proPage.close(); proPage = null; }
+    // A Word or Hangul note that waited for Pro: open it now.
+    const m = viewer.meta;
+    if (isPro() && m && !m.preview && viewer.isOpen && $('[data-pro-open]', viewer.root)) { viewer.meta = null; openDoc(m.id); }
+  } else drawProActions();
+  // Settings and the rows that say "Pro" (the price arrives, a purchase, a refund)
+  if (currentRoute && currentRoute.tab === 'settings') {
+    render({ keepScroll: true });
+    // (the row that opened the page was redrawn: focus goes to the Pro row, not nowhere)
+    setTimeout(() => { if (!proPage && document.activeElement === document.body) { const r = $('[data-a=pro]'); if (r) r.focus({ preventScroll: true }); } }, 320);
+  }
+});
 
 // ====================================================================== preview (a file opened from another app)
 

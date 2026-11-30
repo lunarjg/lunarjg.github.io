@@ -172,11 +172,12 @@ export function formDialog({ title, message, fields, okText = t('ok'), cancelTex
 
 /** Full-height modal page (used for folder picker / setup guide). Returns {el, close}. */
 export function modalPage({ title, body, onClose, rightButton }) {
+  const n = ++dialogSeq;
   const html = `
-    <div class="mpage" role="dialog">
+    <div class="mpage" role="dialog" aria-labelledby="mp${n}t">
       <header class="mpage-head">
         <button class="textbtn" data-mp="close">${esc(t('close'))}</button>
-        <b>${esc(title)}</b>
+        <b id="mp${n}t">${esc(title)}</b>
         ${rightButton ? `<button class="textbtn strong" data-mp="right">${esc(rightButton.label)}</button>` : '<span></span>'}
       </header>
       <div class="mpage-body">${body}</div>
