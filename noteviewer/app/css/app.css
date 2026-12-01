@@ -985,3 +985,9 @@ body.in-viewer #toast { bottom: calc(84px + var(--sab)); }
 .pro .muted.small { text-align: center; }
 :lang(ko) .pro { word-break: keep-all; }
 :lang(ja) .pro { word-break: auto-phrase; }
+/* A PDF with an open password: no cover is made from it, a lock shows instead. */
+.cover .coverlock { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: rgba(255, 255, 255, .92); pointer-events: none; }
+.cover .coverlock .ic { width: 34px; height: 34px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .35)); }
+.vloading .pill-btn { min-height: 44px; }
+.items.list .coverlock .ic { width: 20px; height: 20px; }
+.cover .coverlock .ic { filter: drop-shadow(0 0 2px rgba(0, 0, 0, .55)) drop-shadow(0 1px 3px rgba(0, 0, 0, .4)); }

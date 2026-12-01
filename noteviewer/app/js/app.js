@@ -15,7 +15,7 @@ import * as dropbox from './dropbox.js';
 import * as mybox from './mybox.js';
 import * as webdav from './webdav.js';
 import { AuthError, NetworkError, NotFoundError, BusyError, MAX_FOLDERS as MAX_CLOUD_FOLDERS, newBudget } from './cloud.js';
-import { makeCover, openPdf, extractText } from './pdf.js';
+import { makeCover, openPdf, extractText, isPdfLocked, pdfPassword, rememberPdfPassword } from './pdf.js';
 import { Viewer } from './viewer.js';
 import { icon, hydrateIcons, LOGO } from './icons.js';
 import { $, $$, esc, scrollBehavior, toast, actionSheet, dialog, formDialog, modalPage, fmtDate, fmtAgo, fmtSize, coverColor } from './ui.js';
@@ -393,6 +393,7 @@ let coverBusy = false;
 
 const coverLoads = new Map(); // id -> pending lookup, so two cells of one note share one object URL
 async function coverURL(f) {
+  if (lockedPdf(f)) return null; // (a locked version shows no picture of a page, even an older one)
   const mem = coverURLs.get(f.id);
   if (mem) return mem;
   if (!coverLoads.has(f.id)) {
@@ -426,6 +427,7 @@ async function pumpCovers() {
         if (f.source === 'demo') blob = await (await fetch(f.url)).blob();
         else if (f.source === 'local' || cache.isFresh(f)) blob = await cache.getPdf(f.id);
         if (!blob) continue;
+        if (lockedPdf(f)) continue; // (no cover from a locked PDF: it would show its first page)
         const { blob: jpeg, pages } = await makeCover(blob);
         await idb.put('covers', f.id, { blob: jpeg, modifiedTime: f.modifiedTime, pages });
         const old = coverURLs.get(f.id);
@@ -433,12 +435,28 @@ async function pumpCovers() {
         coverURLs.delete(f.id);
         refreshCells(f.id);
       } catch (e) {
-        console.warn('cover failed', e && e.name);
+        if (isPdfLocked(e)) { markLockedPdf(f); refreshCells(f.id); } else console.warn('cover failed', e && e.name);
       }
     }
   } finally {
     coverBusy = false;
   }
+}
+
+/** PDFs found to need an open password ({id: version}): shown with a "Password" tag, no cover. */
+const lockedPdf = (f) => (kv.get('lockedPdfs', {}) || {})[f.id] === f.modifiedTime;
+function markLockedPdf(f) {
+  const m = kv.get('lockedPdfs', {}) || {};
+  if (m[f.id] === f.modifiedTime) return;
+  m[f.id] = f.modifiedTime;
+  kv.set('lockedPdfs', m);
+  // A cover kept from a version before (it had no password) goes: library, widget and all.
+  idb.del('covers', f.id).catch(() => {});
+  const old = coverURLs.get(f.id);
+  if (old) URL.revokeObjectURL(old.url);
+  coverURLs.delete(f.id);
+  if (widgetCover.key && widgetCover.key.startsWith(f.id + '|')) widgetCover.key = '';
+  sendWidget();
 }
 
 async function fillCover(cell, f) {
@@ -1965,11 +1983,12 @@ function docCell(f, { showPath = false, variant = '' } = {}) {
   const pct = st.lastPage && st.pages ? Math.min(100, Math.round((st.lastPage / st.pages) * 100)) : 0;
   const meta = variant === 'resume' && st.lastPage && st.pages ? t('resumeMeta', { p: st.lastPage, n: st.pages, ago: fmtAgo(st.lastOpened) }) : (path || fmtDate(f.modifiedTime));
   return `<div class="item doc ${selected.has(f.id) ? 'sel' : ''}" data-id="${esc(f.id)}">
-    <a class="thumb" href="#/doc/${encodeURIComponent(f.id)}" data-open${selecting && !variant ? ` role="checkbox" aria-checked="${selected.has(f.id)}"` : ''} aria-label="${esc(f.name)}${converted(f) ? ', ' + formatTag(f.fmt) : ''}${cache.restricted(f.id) ? ', ' + esc(t('readOnlyTag')) : ''}">
+    <a class="thumb" href="#/doc/${encodeURIComponent(f.id)}" data-open${selecting && !variant ? ` role="checkbox" aria-checked="${selected.has(f.id)}"` : ''} aria-label="${esc(f.name)}${converted(f) ? ', ' + formatTag(f.fmt) : ''}${cache.restricted(f.id) ? ', ' + esc(t('readOnlyTag')) : ''}${lockedPdf(f) ? ', ' + esc(t('lockedTag')) : ''}">
       <span class="selmark">${icon('check')}</span>
       <div class="cover" style="--c:${coverColor(f.name)}">
         <img alt="" decoding="async">
         <div class="cover-ph"></div>
+        ${lockedPdf(f) ? `<span class="coverlock" aria-hidden="true">${icon('lock')}</span>` : ''}
       </div>
       ${b.updated ? `<span class="newtag">${t('newTag')}</span>` : ''}
       ${b.notCached ? `<span class="badge cloud" title="${t('notDownloaded')}">${icon('cloud')}</span>` : ''}
@@ -1977,7 +1996,7 @@ function docCell(f, { showPath = false, variant = '' } = {}) {
       ${converted(f) ? `<span class="fmtbadge" aria-hidden="true">${formatTag(f.fmt)}</span>` : ''}
     </a>
     <div class="name">${b.updated ? `<i class="newdot" title="${t('updated')}"></i>` : ''}<span>${esc(f.name)}</span><button class="menubtn" data-menu="${esc(f.id)}" aria-label="${t('more')}">${icon('chevronDown')}</button></div>
-    <div class="meta">${converted(f) ? `<span class="fmttag">${formatTag(f.fmt)}</span> ` : ''}${cache.restricted(f.id) ? `<span class="fmttag">${esc(t('readOnlyTag'))}</span> ` : ''}${esc(meta)}${variant === 'resume' ? '' : '<span class="pagecount"></span>'}</div>
+    <div class="meta">${converted(f) ? `<span class="fmttag">${formatTag(f.fmt)}</span> ` : ''}${cache.restricted(f.id) ? `<span class="fmttag">${esc(t('readOnlyTag'))}</span> ` : ''}${lockedPdf(f) ? `<span class="fmttag">${esc(t('lockedTag'))}</span> ` : ''}${esc(meta)}${variant === 'resume' ? '' : '<span class="pagecount"></span>'}</div>
     ${pct ? `<div class="progress-line" title="${t('percentRead', { pct })}"><i style="width:${pct}%"></i></div>` : ''}
   </div>`;
 }
@@ -2501,7 +2520,8 @@ function fullTextHTML(res) {
 /** Notes whose saved copy is up to date (a stale PDF would be indexed under the new version's time). */
 function searchableFiles() {
   return Object.values(allFiles()).filter((f) => (!remote(f) || cache.isFresh(f)) // not an old copy
-    && !(remote(f) && converted(f) && !isPro())); // (a cloud's Word or Hangul note needs Pro, its text too)
+    && !(remote(f) && converted(f) && !isPro()) // (a cloud's Word or Hangul note needs Pro, its text too)
+    && !lockedPdf(f)); // (a PDF with a password: its text isn't read or kept)
 }
 
 async function fileBlob(f) {
@@ -2616,6 +2636,7 @@ async function runOcrAll() {
           doc.destroy();
         }
       } catch (e) {
+        if (isPdfLocked(e)) continue; // (a locked PDF isn't read: what it would find is kept)
         if (!stopped()) { console.warn('handwriting recognition failed', e && e.name); toast(t('ocrFailed')); }
         break;
       }
@@ -3512,6 +3533,7 @@ async function openDoc(id, page) {
     if (e && e.name === 'AbortError') { if (seq === openSeq) { viewer.meta = null; openDoc(id, page); } return; }
     const loading = $('.vloading', viewer.root);
     loading.hidden = false;
+    if (e && e.locked) { showLockedNote(f, e, page); return; }
     if (e && e.pro) {
       loading.innerHTML = `
       <div class="empty">${icon('star')}<b>${t('proNeedDocs')}</b><p>${esc(t('proNeedDocsSub'))}</p>
@@ -3537,6 +3559,19 @@ async function openDoc(id, page) {
 
 let openConversion = null;
 
+/** A PDF whose password wasn't given: a screen to enter it, in place of the note. */
+function showLockedNote(f, e, page) {
+  markLockedPdf({ ...f, modifiedTime: (e && e.version) || f.modifiedTime }); // (the version refused)
+  const loading = $('.vloading', viewer.root);
+  loading.hidden = false;
+  loading.innerHTML = `
+      <div class="empty">${icon('lock')}<b>${t('pdfLockedTitle')}</b><p>${esc(t('pdfLockedInfo'))}</p>
+      <button class="pill-btn" data-unlock>${t('pdfPasswordEnter')}</button></div>`;
+  const unlock = $('[data-unlock]', loading);
+  unlock.onclick = () => { viewer.meta = null; openDoc(f.id, page); };
+  unlock.focus({ preventScroll: true }); // (where the dialog was: not lost to the page)
+}
+
 /** The open note has a newer version: offer it, once per version (not again at every sync). */
 function offerNewVersion(files) {
   const open = viewer.meta;
@@ -3550,6 +3585,9 @@ async function reloadOpenDoc(force = false) {
   const meta = viewer.meta;
   if (!meta) return;
   const stillHere = () => viewer.isOpen && viewer.meta === meta;
+  // (after a reload started, the viewer holds the new version's details: the same note by id)
+  const sameNote = () => viewer.isOpen && viewer.meta && viewer.meta.id === meta.id;
+  let readAt = 0;
   const f = findFile(meta.id);
   if (!f) return;
   f.path = meta.path;
@@ -3568,9 +3606,11 @@ async function reloadOpenDoc(force = false) {
     if (!stillHere()) return; // the user switched notes or left the viewer meanwhile
     // Still only the old copy (the download failed again): getPdf said so; nothing to reload.
     if (blob.staleVersion && blob.staleVersion === meta.modifiedTime) { viewer.loading.hidden = true; meta.offered = undefined; return; }
+    readAt = viewer.current + 1; // (before the reload: opening drops the old document)
     const added = await viewer.reload(blob.staleVersion ? { ...f, modifiedTime: blob.staleVersion } : f, blob);
     if (!added) toast(t('updatedToLatest')); // otherwise the "new pages" offer is showing
   } catch (e) {
+    if (e && e.locked) { if (sameNote()) showLockedNote(f, e, readAt > 0 ? readAt : undefined); return; } // (a new password)
     if (!stillHere()) return;
     viewer.loading.hidden = true;
     if (e && e.pro) openPro('docs'); else toast(e.message);
@@ -3884,14 +3924,15 @@ async function sendWidget() {
     return { id: f.id, name: f.name, page, pages, sub: pages ? t('pageOfN', { cur: page, n: pages }) : '' };
   });
   const first = notes[0];
-  const coverKey = first ? first.id + '|' + (first.modifiedTime || '') : '';
+  const locked = !!first && lockedPdf(first); // (a locked version: never a picture of its page)
+  const coverKey = first ? first.id + '|' + (first.modifiedTime || '') + (locked ? '|locked' : '') : '';
   const key = JSON.stringify(items) + coverKey + currentLang();
   if (key === widgetSent) return;
   // (coverId: the note the cover belongs to; the widget shows it only on that note's row)
   const send = (cover) => { NATIVE.setWidget(JSON.stringify({ items, cover, coverId: first ? first.id : '', title: t('continueReading'), empty: t('widgetEmpty') })); };
-  if (!first || widgetCover.key === coverKey) {
+  if (!first || locked || widgetCover.key === coverKey) {
     widgetSent = key;
-    send(first ? widgetCover.b64 : '');
+    send(first && !locked ? widgetCover.b64 : '');
     return;
   }
   send(''); // right away (the app may be on its way to the background), the cover follows
@@ -3901,7 +3942,8 @@ async function sendWidget() {
     b64 = rec && rec.blob ? await base64Of(rec.blob) : '';
   } catch { /* no cover */ }
   const now = resumeNotes()[0];
-  if (!now || now.id + '|' + (now.modifiedTime || '') !== coverKey) return; // a newer push owns it
+  // (a newer push owns it; also when the note was found locked meanwhile)
+  if (!now || now.id + '|' + (now.modifiedTime || '') + (lockedPdf(now) ? '|locked' : '') !== coverKey) return;
   if (b64) { widgetCover.key = coverKey; widgetCover.b64 = b64; widgetSent = key; } // no cover yet: try again next time
   send(b64);
 }
@@ -4138,7 +4180,7 @@ async function showPreview() {
   } catch (e) {
     console.error(e);
     p.failed = true; // (a same-name question still up for it adds nothing)
-    if (preview === p) { preview = null; toast(t('shareFailed', { name: p.name }), { duration: 6000 }); closeViewer(); }
+    if (preview === p) { preview = null; toast(e && e.locked ? t('pdfNotOpened', { name: p.name }) : t('shareFailed', { name: p.name }), { duration: 6000 }); closeViewer(); }
   }
 }
 
@@ -4161,6 +4203,8 @@ async function addPreview(id) {
       return;
     }
     if (!stored) return; // dismissed (same name)
+    // (a locked PDF's password typed for the preview opens it in the library too)
+    if (pdfPassword(p.meta.id) != null) rememberPdfPassword(stored.id, pdfPassword(p.meta.id));
     updateDocState(stored.id, { lastPage: page });
     if (preview !== p) { // another file opened meanwhile: it stays; this one is in the library
       toast(stored.replaced ? t('sameNameUpdated') : t('addedToLibrary'), { action: t('open'), onAction: () => openFromApp(stored.id) });

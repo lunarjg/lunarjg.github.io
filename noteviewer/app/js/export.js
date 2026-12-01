@@ -24,6 +24,7 @@ export async function extractPdf(srcBlob, pageNums, inkOf = null) {
   const lib = await loadPdfLib();
   const { PDFDocument } = lib;
   const src = await PDFDocument.load(await srcBlob.arrayBuffer(), { ignoreEncryption: true, updateMetadata: false });
+  if (src.isEncrypted) throw encrypted(); // (its pages can't be copied readable: see imagesPdf)
   const out = await PDFDocument.create();
   const copied = await out.copyPages(src, pageNums.map((n) => n - 1));
   copied.forEach((p, k) => {
@@ -42,6 +43,7 @@ export async function extractPdf(srcBlob, pageNums, inkOf = null) {
 export async function inkIntoWholePdf(srcBlob, inkOf) {
   const lib = await loadPdfLib();
   const doc = await lib.PDFDocument.load(await srcBlob.arrayBuffer(), { ignoreEncryption: true, updateMetadata: false });
+  if (doc.isEncrypted) throw encrypted();
   doc.getPages().forEach((p, k) => {
     const ink = inkOf(k + 1);
     if (ink && ink.strokes.length) inkIntoPdfPage(lib, p, ink.strokes, ink.vt);
@@ -49,8 +51,39 @@ export async function inkIntoWholePdf(srcBlob, inkOf) {
   return new Blob([await doc.save()], { type: 'application/pdf' });
 }
 
+/**
+ * An encrypted PDF (a password, or only print/copy limits): pdf-lib can't decrypt it, so pages copied
+ * from it would come out blank. Such pages are drawn instead (imagesPdf).
+ */
+function encrypted() {
+  const e = new Error('encrypted');
+  e.encrypted = true;
+  return e;
+}
+
+/**
+ * A new PDF of the given pages drawn as pictures by PDF.js (`doc`, already open: also one opened
+ * with its password), each at its page size, with handwriting (`strokesOf(n)`: strokes or nothing).
+ * For encrypted PDFs, whose pages can't be copied. The text can't be selected in the result.
+ */
+export async function imagesPdf(doc, pageNums, strokesOf = null, isCancelled = () => false) {
+  const lib = await loadPdfLib();
+  const out = await lib.PDFDocument.create();
+  for (const n of pageNums) {
+    if (isCancelled()) return null; // (cancelled: no copy is made)
+    const page = await doc.getPage(n);
+    const base = page.getViewport({ scale: 1 });
+    const jpeg = await pageToPng(doc, n, strokesOf ? strokesOf(n) : null, 'image/jpeg');
+    const img = await out.embedJpg(await jpeg.arrayBuffer());
+    const p = out.addPage([base.width, base.height]);
+    p.drawImage(img, { x: 0, y: 0, width: base.width, height: base.height });
+  }
+  if (isCancelled()) return null;
+  return new Blob([await out.save()], { type: 'application/pdf' });
+}
+
 /** One page as a PNG (white background), with its handwriting if given. `doc`: an open PDF.js document. */
-export async function pageToPng(doc, n, strokes = null) {
+export async function pageToPng(doc, n, strokes = null, type = 'image/png') {
   const page = await doc.getPage(n);
   const base = page.getViewport({ scale: 1 });
   const scale = Math.min(6, IMAGE_LONG_SIDE / Math.max(base.width, base.height));
@@ -64,7 +97,7 @@ export async function pageToPng(doc, n, strokes = null) {
   try {
     await page.render({ canvasContext: ctx, viewport: vp }).promise;
     if (strokes) drawInk(ctx, strokes, scale);
-    return await new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG'))), 'image/png'));
+    return await new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG'))), type, 0.9));
   } finally {
     canvas.width = canvas.height = 0;
   }

@@ -3,11 +3,11 @@
 // page thumbnails / bookmarks / outline sheet, in-document search (with handwriting on Android),
 // working PDF links.
 
-import { openPdf, renderToCanvas, extractText } from './pdf.js';
+import { openPdf, renderToCanvas, extractText, isPdfLocked, pdfPasswordWrong, pdfPassword, rememberPdfPassword } from './pdf.js';
 import { docState, updateDocState, kv, settings, saveSettings, idb, cache } from './store.js';
-import { $, $$, esc, scrollBehavior, toast, dialog, actionSheet, mountOverlay, fmtDate, fmtSize } from './ui.js';
+import { $, $$, esc, scrollBehavior, toast, dialog, formDialog, actionSheet, mountOverlay, fmtDate, fmtSize } from './ui.js';
 import { icon, hydrateIcons } from './icons.js';
-import { extractPdf, inkIntoWholePdf, pageToPng, makeZip, saveFile, safeFileName } from './export.js';
+import { extractPdf, inkIntoWholePdf, imagesPdf, pageToPng, makeZip, saveFile, safeFileName } from './export.js';
 import { t, joinList, listSep } from './i18n.js';
 import { ocrSupported, ocrOn, loadOcr, indexDoc, doneCount, findAll, boxFor } from './ocr.js';
 import { detectToc } from './toc.js';
@@ -107,7 +107,8 @@ export class Viewer {
     this.meta = meta;
     const gen = ++this.gen;
     this.showLoading(t('preparingPages'));
-    const doc = await openPdf(blob);
+    const doc = await this.openLocked(meta, blob, gen);
+    if (!doc) return;
     if (gen !== this.gen) { doc.destroy(); return; }
     this.doc = doc;
     this.relayoutPending = false;
@@ -224,6 +225,7 @@ export class Viewer {
   }
 
   close() {
+    if (this.closePasswordDialog) { const c = this.closePasswordDialog; this.closePasswordDialog = null; c(); }
     this.setInking(false);
     this.root.classList.remove('previewing');
     if (this.previewBar) this.previewBar.hidden = true;
@@ -1297,6 +1299,61 @@ export class Viewer {
   }
 
   /** Export sheet: PDF or images (optionally one ZIP), with an editable file name. */
+  /**
+   * The PDF, asking for its open password when it has one (remembered while the app is open, never
+   * stored). Null when another note was opened meanwhile; a refused password throws (e.locked).
+   */
+  async openLocked(meta, blob, gen) {
+    // First without a password (pdf.js opens a file that has none even when given one: a version
+    // without a password mustn't count as locked), then the one remembered, then asked.
+    const remembered = pdfPassword(meta.id);
+    let password;
+    let triedRemembered = false;
+    let typed = false; // (a remembered password that no longer works isn't "wrong": a new version)
+    let wrong = false;
+    for (;;) {
+      try {
+        const doc = await openPdf(blob, { password });
+        if (password != null) {
+          rememberPdfPassword(meta.id, password);
+          blob.locked = true; // (its pages aren't kept in readable form: see locked())
+        } else if (remembered != null) rememberPdfPassword(meta.id, null); // (it has none now)
+        return doc;
+      } catch (e) {
+        if (!isPdfLocked(e)) throw e;
+        if (gen !== this.gen) return null;
+        if (password == null && remembered != null && !triedRemembered) { triedRemembered = true; password = remembered; continue; }
+        if (password != null) { rememberPdfPassword(meta.id, null); wrong = typed && pdfPasswordWrong(e); }
+        this.loading.hidden = true;
+        const v = await formDialog({
+          title: t('pdfPasswordTitle'),
+          message: wrong ? t('pdfPasswordWrong') : t('pdfPasswordMsg', { name: meta.name || '' }),
+          fields: [{ name: 'pw', label: t('pdfPasswordLabel'), type: 'password', autocomplete: 'off' }],
+          okText: t('open'),
+          // (another note opened meanwhile, or this one closed: the question goes with it)
+          bindClose: (close) => { this.closePasswordDialog = close; },
+        });
+        this.closePasswordDialog = null;
+        if (gen !== this.gen) return null;
+        if (v && !v.pw) { wrong = false; continue; } // (Open with nothing typed: asked again)
+        if (!v) {
+          const err = new Error(t('pdfLockedInfo'));
+          err.locked = true;
+          err.version = meta.modifiedTime; // (the version that was refused)
+          throw err;
+        }
+        password = v.pw;
+        typed = true;
+        this.showLoading(t('preparingPages'));
+      }
+    }
+  }
+
+  /** Opened with a password: nothing readable of it is kept (contents, search text, chapters). */
+  locked() {
+    return !!(this.blob && this.blob.locked);
+  }
+
   /** A distribution document's copy: kept to reading (its author chose: no copying or printing). */
   restricted() {
     // (the copy being shown says so itself: the index may still describe an older version)
@@ -1378,7 +1435,7 @@ export class Viewer {
       try {
         const inkMap = hasInkPicked && withInk ? await this.inkForExport(nums, src) : null;
         const msg = fmt === 'pdf'
-          ? await this.exportPdf(nums, file, progress, src, inkMap)
+          ? await this.exportPdf(nums, file, progress, src, inkMap, () => cancelled || this.doc !== src.doc)
           : await this.exportImages(nums, file, nums.length > 1 && zip, progress, () => cancelled || this.doc !== src.doc, src, inkMap);
         if (cancelled) return;
         close();
@@ -1408,17 +1465,28 @@ export class Viewer {
     return map.size ? map : null;
   }
 
-  async exportPdf(nums, file, progress, src, inkMap = null) {
+  async exportPdf(nums, file, progress, src, inkMap = null, isCancelled = () => false) {
     if (!src || src.blob.restricted) throw new Error(t('restrictedDoc'));
     progress(t('exportingPdf'), null);
     const whole = nums.length === src.doc.numPages && nums.every((n, i) => n === i + 1);
-    const blob = whole && !inkMap ? src.blob // every page in order, nothing written on them: the original file as it is
-      : whole ? await inkIntoWholePdf(src.blob, (n) => inkMap.get(n)) // (keeps its outline and forms)
-        : await extractPdf(src.blob, nums, inkMap && ((n) => inkMap.get(n)));
+    const strokesOf = (n) => (inkMap && inkMap.get(n) ? inkMap.get(n).strokes : null);
+    let blob;
+    try {
+      blob = whole && !inkMap ? src.blob // every page in order, nothing written on them: the original file as it is
+        : whole ? await inkIntoWholePdf(src.blob, (n) => inkMap.get(n)) // (keeps its outline and forms)
+          : await extractPdf(src.blob, nums, inkMap && ((n) => inkMap.get(n)));
+    } catch (e) {
+      // An encrypted PDF (a password, or only print/copy limits): its pages are drawn instead.
+      if (!e || !e.encrypted) throw e;
+      blob = await imagesPdf(src.doc, nums, strokesOf, isCancelled);
+      if (!blob) return ''; // (cancelled: nothing is saved)
+      blob.drawn = true;
+    }
+    if (isCancelled()) return ''; // (not even a copy made already: cancelled before saving)
     progress(t('exportingSave'), null);
     const name = file + '.pdf';
     if (!(await saveFile(blob, name))) throw new Error(t('saveFailed'));
-    return t('savedToDownloads', { name });
+    return t(blob.drawn ? 'savedImagePdf' : 'savedToDownloads', { name });
   }
 
   async exportImages(nums, file, zip, progress, isCancelled, src, inkMap = null) {
@@ -1527,7 +1595,7 @@ export class Viewer {
         console.warn('auto contents', e);
         return []; // shown as "none found", not remembered: a passing failure tries again
       }
-      if (items && !meta.preview) idb.put('texts', key, { version, items }).catch(() => {});
+      if (items && !meta.preview && !this.locked()) idb.put('texts', key, { version, items }).catch(() => {});
       return items;
     })().then((items) => {
       if (this.autoTocJob === job) this.autoTocJob = null;
@@ -1638,7 +1706,7 @@ export class Viewer {
     const done = this.meta && this.meta.preview ? n : doneCount(this.ocr); // (a preview's handwriting isn't read)
     let status = '';
     if (ocrOn() && done < n && this.ocrError) status = `<div class="sr-ocr" role="status">${esc(t('ocrFailed'))}</div>`;
-    else if (ocrOn() && done < n) status = `<div class="sr-ocr" role="status"><div class="spinner sm"></div>${esc(this.ocrWaiting ? t('ocrPreparing') : t('ocrProgress', { i: done, n }))}</div>`;
+    else if (ocrOn() && done < n && !this.locked()) status = `<div class="sr-ocr" role="status"><div class="spinner sm"></div>${esc(this.ocrWaiting ? t('ocrPreparing') : t('ocrProgress', { i: done, n }))}</div>`;
     else if (!ocrOn() && ocrSupported()) status = `<button class="sr-ocr on" data-act="ocr-enable">${icon('pen')}<span>${esc(t('ocrEnable'))}</span></button>`;
     if (this.meta && this.meta.preview) status = ocrSupported() ? `<div class="sr-ocr">${esc(t('previewOcrLater'))}</div>` : '';
     if (!hits.length) {
@@ -1659,6 +1727,7 @@ export class Viewer {
     if (this.meta && this.meta.preview) return; // (read once it is in the library)
     if (this.ocrRunning || !this.doc || !this.meta || doneCount(this.ocr) >= this.pages.length) return;
     if (this.restricted()) return; // (its text isn't read out, by hand or otherwise)
+    if (this.locked()) return; // (what handwriting search reads is kept: not for a locked PDF)
     const gen = this.gen;
     const meta = this.meta;
     this.ocrRunning = true;
@@ -2600,14 +2669,24 @@ export class Viewer {
     const src = { blob: this.blob, doc: this.doc };
     const name = safeFileName(this.meta.name) + '.pdf';
     let ok = false;
+    let drawn = false;
     try {
       const inkMap = withInk ? await this.inkForExport(nums, src) : null;
-      const blob = inkMap ? await inkIntoWholePdf(src.blob, (n) => inkMap.get(n)) : src.blob;
+      let blob = src.blob;
+      if (inkMap) {
+        try {
+          blob = await inkIntoWholePdf(src.blob, (n) => inkMap.get(n));
+        } catch (e) {
+          if (!e || !e.encrypted) throw e;
+          blob = await imagesPdf(src.doc, nums, (n) => (inkMap.get(n) ? inkMap.get(n).strokes : null)); // (see exportPdf)
+          drawn = true;
+        }
+      }
       ok = await saveFile(blob, name);
     } catch (e) {
       console.error(e);
     }
-    toast(ok ? t('savedToDownloads', { name }) : t('saveFailed'));
+    toast(ok ? t(drawn ? 'savedImagePdf' : 'savedToDownloads', { name }) : t('saveFailed'), drawn ? { duration: 6000 } : undefined);
   }
 }
 

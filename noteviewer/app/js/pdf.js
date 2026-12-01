@@ -13,16 +13,42 @@ export function loadPdfjs() {
   return libPromise;
 }
 
-export async function openPdf(blob) {
+/**
+ * A PDF opened for reading. `password`: for a PDF locked with an open password (one with only a
+ * permissions password opens without). A locked one without the right password rejects with an
+ * error that isPdfLocked() recognizes (wrong: pdfPasswordWrong()).
+ */
+export async function openPdf(blob, { password } = {}) {
   const lib = await loadPdfjs();
   const data = new Uint8Array(await blob.arrayBuffer());
-  return lib.getDocument({
+  const task = lib.getDocument({
     data,
+    ...(typeof password === 'string' ? { password } : {}),
     cMapUrl: BASE + 'cmaps/',
     cMapPacked: true,
     standardFontDataUrl: BASE + 'standard_fonts/',
     isEvalSupported: false,
-  }).promise;
+  });
+  // (no onPassword: pdf.js then refuses a locked file at once with a PasswordException, code 1
+  // for no password and 2 for a wrong one)
+  try {
+    return await task.promise;
+  } catch (err) {
+    task.destroy().catch(() => {});
+    throw err;
+  }
+}
+
+/** The PDF needs an open password (none or a wrong one was given). */
+export const isPdfLocked = (e) => !!e && e.name === 'PasswordException';
+/** The password given was wrong (not just missing). */
+export const pdfPasswordWrong = (e) => isPdfLocked(e) && e.code === 2;
+
+// Passwords typed while the app is open (never stored): the same note opens again without asking.
+const unlocked = new Map();
+export const pdfPassword = (id) => unlocked.get(id);
+export function rememberPdfPassword(id, password) {
+  if (password == null) unlocked.delete(id); else unlocked.set(id, password);
 }
 
 /** Render one page into a new canvas that is `cssWidth` CSS pixels wide. */
